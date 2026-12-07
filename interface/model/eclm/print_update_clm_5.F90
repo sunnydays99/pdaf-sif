@@ -70,6 +70,7 @@ subroutine print_update_clm(ts,ttot) bind(C,name="print_update_clm")
     character(len=300) :: update_filename
     integer :: nerror
     integer :: ndlon, ndlat
+    logical :: fexist
 
     ! SIF: local variables for patch -> gridcell averaging and gathering
     integer  :: g, p, ier, pid, numsend
@@ -95,7 +96,8 @@ subroutine print_update_clm(ts,ttot) bind(C,name="print_update_clm")
 
     if (masterproc) then
         call get_update_filename(update_filename)
-        if (ts==1) then
+        inquire(file=trim(update_filename), exist=fexist)
+        if (ts==1 .or. .not. fexist) then
             status = nf90_create(update_filename, NF90_CLOBBER, il_file_id)
             status = nf90_def_dim(il_file_id, "x",  ndlon,  dimids(1))
             status = nf90_def_dim(il_file_id, "y",  ndlat,  dimids(2))

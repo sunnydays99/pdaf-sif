@@ -212,6 +212,10 @@ void update_tsmp(){
     if ((clmupdate_tws != 0) || (clmupdate_swc != 0 && clmprint_inc !=0)){
       print_inc_clm();
     }
+    /* SIF: LEAFC/LEAFN and their increments, enkfpf.par "CLM:print_inc" */
+    if (clmupdate_sif != 0 && clmprint_inc != 0){
+      print_update_clm(&tcycle, &total_steps);
+    }
 #endif
   }
 #endif
