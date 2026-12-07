@@ -26,6 +26,8 @@ MODULE obs_SIF_pdafomi
     ! -----------------------------------------------------------------------
     REAL, ALLOCATABLE, SAVE :: fsno_current(:)    !< gridcell snow fraction [-]
     INTEGER, SAVE :: obs_begg = 0                 !< begg at the time of init_dim_obs_SIF
+    INTEGER, ALLOCATABLE, SAVE :: obs_slot_p(:)   !< (dim_obs_p) slot of the obs-equivalent block
+                                                  !< (UTC hour - sif_hour_first + 1 for sif_mode=0, 1 otherwise)
 
     ! Declare instances of observation data types used here
     TYPE(obs_f), TARGET, PUBLIC :: thisobs      ! full observation
@@ -47,7 +49,7 @@ CONTAINS
     !!
     SUBROUTINE init_dim_obs_SIF(step, dim_obs)
 
-      USE mpi, ONLY: MPI_INTEGER, MPI_DOUBLE_PRECISION, MPI_IN_PLACE, MPI_SUM
+      USE mpi, ONLY: MPI_INTEGER, MPI_DOUBLE_PRECISION, MPI_IN_PLACE, MPI_SUM, MPI_LOGICAL
       USE mod_parallel_pdaf, &
           ONLY: mype_filter, comm_filter, npes_filter, abort_parallel, mype_world
       USE mod_assimilation, &
@@ -61,7 +63,8 @@ CONTAINS
       USE enkf_clm_mod, ONLY: clmstatevec_allcol, clmstatevec_only_active, &
                                clmstatevec_max_layer, state_clm2pdaf_p, &
                                domain_def_clm, clmupdate_sif, &
-                               sif_idx_of_g, sifescn_mean_g
+                               sif_idx_of_g, sif_obs_eq_g, &
+                               clmsif_mode, clmsif_hour_first, n_sif_slots
       USE shr_kind_mod, ONLY: r8 => shr_kind_r8
       USE GridcellType, ONLY: grc
       USE clm_varcon,   ONLY: spval, ispval
@@ -90,6 +93,9 @@ CONTAINS
       REAL, ALLOCATABLE :: obserr(:)      ! per-obs error (if multierr==1)
       REAL, ALLOCATABLE :: obscov(:,:)    ! obs covariance (unused for SIF)
       INTEGER, ALLOCATABLE :: layer_obs(:)! obs layer (always 1 for SIF)
+      REAL,    ALLOCATABLE :: hour_obs(:) ! UTC hour of each obs (variable obs_hour, optional)
+      INTEGER, ALLOCATABLE :: slot_obs(:) ! slot in the obs-equivalent block, 0 = unusable
+      LOGICAL :: has_hour
       CHARACTER(len=110) :: current_observation_filename
       CHARACTER(len=20)  :: obs_type_name
 
@@ -163,6 +169,45 @@ CONTAINS
       CALL mpi_bcast(dr_obs,    2,       MPI_DOUBLE_PRECISION, 0, comm_filter, ierror)
       CALL mpi_bcast(layer_obs, dim_obs, MPI_INTEGER,          0, comm_filter, ierror)
 
+      ! -----------------------------------------------------------------------
+      ! Observation time -> slot of the obs-equivalent block (enkf_clm_mod)
+      !  sif_mode=0: slot = floor(obs_hour) - sif_hour_first + 1; obs outside
+      !              the buffered hours are rejected. obs_hour (UTC, may be
+      !              fractional, e.g. 13.6) is required unless only one hour
+      !              is buffered.
+      !  sif_mode=1: one slot (window mean); obs_hour is ignored.
+      ! -----------------------------------------------------------------------
+      ALLOCATE(hour_obs(dim_obs), slot_obs(dim_obs))
+      hour_obs = -1.0
+      IF (mype_filter == 0) CALL read_sif_obs_hour(current_observation_filename, dim_obs, hour_obs, has_hour)
+      CALL mpi_bcast(has_hour, 1, MPI_LOGICAL, 0, comm_filter, ierror)
+      CALL mpi_bcast(hour_obs, dim_obs, MPI_DOUBLE_PRECISION, 0, comm_filter, ierror)
+
+      IF (clmsif_mode == 0) THEN
+          IF (.NOT. has_hour .AND. n_sif_slots > 1) THEN
+              IF (mype_filter == 0) WRITE(*,*) "TSMP-PDAF: ERROR SIF obs file without obs_hour, ", &
+                  "but sif_mode=0 buffers several hours: ", TRIM(current_observation_filename)
+              CALL abort_parallel()
+          END IF
+          IF (has_hour) THEN
+              DO i = 1, dim_obs
+                  IF (hour_obs(i) < 0.0 .OR. hour_obs(i) >= 24.0) THEN
+                      slot_obs(i) = 0
+                  ELSE
+                      slot_obs(i) = INT(hour_obs(i)) - clmsif_hour_first + 1
+                      IF (slot_obs(i) < 1 .OR. slot_obs(i) > n_sif_slots) slot_obs(i) = 0
+                  END IF
+              END DO
+          ELSE
+              slot_obs = 1
+          END IF
+      ELSE
+          slot_obs = 1
+      END IF
+      IF (mype_filter == 0 .AND. COUNT(slot_obs == 0) > 0) &
+          WRITE(*,'(a,i8,a)') " SIF: ", COUNT(slot_obs == 0), &
+              " obs outside the buffered UTC hours (CLM:sif_hour_first/last) rejected"
+
       thisobs%infile = 1
       CALL domain_def_clm(lon_obs, lat_obs, dim_obs, longxy, latixy, longxy_obs, latixy_obs)
 
@@ -203,7 +248,7 @@ CONTAINS
               deltay = ABS(lat(g) - lat_obs(i))
 
               IF ((deltax <= dr_obs(1)) .AND. (deltay <= dr_obs(2))) THEN
-                  IF (.NOT. sif_obs_valid(g, obs_g(i))) CYCLE   ! QC (snow, no vegetation, no model SIF)
+                  IF (.NOT. sif_obs_valid(g, obs_g(i), slot_obs(i))) CYCLE   ! QC (snow, no vegetation, no model SIF)
 
                   dim_obs_p = dim_obs_p + 1
                   thisobs%id_obs_p(1, g-begg+1) = 1
@@ -277,7 +322,7 @@ CONTAINS
                   deltay = ABS(lat(g) - lat_obs(i))
 
                   IF ((deltax <= dr_obs(1)) .AND. (deltay <= dr_obs(2))) THEN
-                      IF (.NOT. sif_obs_valid(g, obs_g(i))) CYCLE
+                      IF (.NOT. sif_obs_valid(g, obs_g(i), slot_obs(i))) CYCLE
 
                       ! Obs rejected by QC (or over ocean) keep obs_pdaf2nc = 0.
 
@@ -313,6 +358,8 @@ CONTAINS
       ALLOCATE(obs_p(dim_obs_p))
       IF (ALLOCATED(obs_index_p)) DEALLOCATE(obs_index_p)
       ALLOCATE(obs_index_p(dim_obs_p))
+      IF (ALLOCATED(obs_slot_p)) DEALLOCATE(obs_slot_p)
+      ALLOCATE(obs_slot_p(MAX(dim_obs_p,1)))
 
       cnt = 1
       DO i = 1, dim_obs_nc
@@ -322,11 +369,12 @@ CONTAINS
               deltay = ABS(lat(g) - lat_obs(i))
 
               IF ((deltax <= dr_obs(1)) .AND. (deltay <= dr_obs(2))) THEN
-                  IF (.NOT. sif_obs_valid(g, obs_g(i))) CYCLE
+                  IF (.NOT. sif_obs_valid(g, obs_g(i), slot_obs(i))) CYCLE
 
                   ocoord_p(1, cnt) = lon_obs(i) * pi / 180.0  ! haversine: radians
                   ocoord_p(2, cnt) = lat_obs(i) * pi / 180.0
                   obs_index_p(cnt) = g - begg + 1              ! gridcell offset
+                  obs_slot_p(cnt)  = slot_obs(i)               ! hour slot / window
                   obs_p(cnt)       = obs_g(i)
 
                   IF (multierr == 1) THEN
@@ -349,18 +397,20 @@ CONTAINS
       IF (ALLOCATED(layer_obs)) DEALLOCATE(layer_obs)
       IF (ALLOCATED(obserr))    DEALLOCATE(obserr)
       IF (ALLOCATED(obscov))    DEALLOCATE(obscov)
+      DEALLOCATE(hour_obs, slot_obs)
 
     CONTAINS
 
-      !> QC for observation value obsval at gridcell g
-      LOGICAL FUNCTION sif_obs_valid(g, obsval)
-        INTEGER, INTENT(in) :: g
+      !> QC for observation value obsval at gridcell g, compared with slot islot
+      LOGICAL FUNCTION sif_obs_valid(g, obsval, islot)
+        INTEGER, INTENT(in) :: g, islot
         REAL,    INTENT(in) :: obsval
         sif_obs_valid = .FALSE.
-        IF (sif_idx_of_g(g) == 0)               RETURN   ! gridcell not in SIF state block
-        IF (fsno_current(g-begg+1) > 0.5)       RETURN   ! snow-covered
-        IF (sifescn_mean_g(g) >= 1.e30_r8)      RETURN   ! no model SIF
-        IF (sifescn_mean_g(g) <= 0.0_r8)        RETURN   ! night / no vegetation
+        IF (islot < 1)                               RETURN   ! obs time not buffered
+        IF (sif_idx_of_g(g) == 0)                    RETURN   ! gridcell not in SIF state block
+        IF (fsno_current(g-begg+1) > 0.5)            RETURN   ! snow-covered
+        IF (sif_obs_eq_g(g, islot) >= 1.e30_r8)      RETURN   ! no model SIF for this hour/window
+        IF (sif_obs_eq_g(g, islot) <= 0.0_r8)        RETURN   ! night / no vegetation
         IF (obsval < -1.e10)                    RETURN   ! fill value of the obs file
         sif_obs_valid = .TRUE.
       END FUNCTION sif_obs_valid
@@ -380,7 +430,7 @@ CONTAINS
 
       USE mod_assimilation,  ONLY: obs_index_p
       USE PDAFomi_obs_f,     ONLY: PDAFomi_gather_obsstate
-      USE enkf_clm_mod,      ONLY: clm_sif_obs_offset, sif_idx_of_g
+      USE enkf_clm_mod,      ONLY: clm_sif_obs_offset, sif_idx_of_g, num_sif_g
 
       IMPLICIT NONE
 
@@ -399,7 +449,8 @@ CONTAINS
 
       DO i = 1, thisobs%dim_obs_p
           g = obs_begg + obs_index_p(i) - 1
-          ostate_p(i) = state_p(clm_sif_obs_offset + sif_idx_of_g(g))
+          ! obs-equivalent block is slot-major: one block of num_sif_g per hour/window
+          ostate_p(i) = state_p(clm_sif_obs_offset + (obs_slot_p(i)-1)*num_sif_g + sif_idx_of_g(g))
       END DO
 
       CALL PDAFomi_gather_obsstate(thisobs, ostate_p, ostate)
@@ -692,6 +743,7 @@ CONTAINS
       IF (ALLOCATED(obs_l_all))            DEALLOCATE(obs_l_all)
 
       IF (ALLOCATED(fsno_current))   DEALLOCATE(fsno_current)
+      IF (ALLOCATED(obs_slot_p))     DEALLOCATE(obs_slot_p)
 
       firstobs = 0
 
@@ -699,17 +751,48 @@ CONTAINS
 
     !! Model SIF used for the comparison: SIFESCN (sifescn_patch), the SIF
     !! escaping the canopy in nadir direction, i.e. what TROPOMI/GOME-2 see,
-    !! rather than the total emitted FSIF. It enters the state vector as the
-    !! instantaneous value of the last model time step before the analysis
-    !! (enkf_clm_mod, set_clm_statevec_sif), so the DA time should be set close
-    !! to the satellite overpass. NOTE units: sifescn_patch is a flux
+    !! rather than the total emitted FSIF. How it is sampled is set by
+    !! CLM:sif_mode in enkf.par (enkf_clm_mod, sif_accumulate):
+    !!   0: hourly means (UTC) of the current day; each obs is compared with
+    !!      the hour given by obs_hour in the obs file (asynchronous EnKF), so the
+    !!      analysis can run after the last overpass of the day.
+    !!   1: mean over all time steps since the last SIF analysis (window mean;
+    !!      compare with e.g. 8-day TROPOSIF means, 24 h model mean). NOTE units: sifescn_patch is a flux
     !! (W m-2 um-1, no sr); satellite SIF is a radiance (mW m-2 sr-1 nm-1 =
     !! W m-2 sr-1 um-1) -> divide the model value by pi (Lambertian) or
     !! multiply the observations by pi before assimilation.
     !!
+    !! read_sif_obs_hour: optional variable obs_hour (UTC hours, real) with the
+    !! same record dimension as the obs. has_hour=.false. if it is not in the file.
+    !!
     !! read_fsno_for_qc: column-average frac_sno_col over hydrologically active
     !! columns, indexed (1 : endg-begg+1). One pass over the columns.
     !!
+    SUBROUTINE read_sif_obs_hour(fname, n, hour, has_hour)
+
+      USE netcdf
+
+      IMPLICIT NONE
+
+      CHARACTER(len=*), INTENT(in)  :: fname
+      INTEGER,          INTENT(in)  :: n
+      REAL,             INTENT(out) :: hour(n)
+      LOGICAL,          INTENT(out) :: has_hour
+      INTEGER :: ncid, varid, status
+
+      hour     = -1.0
+      has_hour = .FALSE.
+      status = nf90_open(TRIM(fname), NF90_NOWRITE, ncid)
+      IF (status /= nf90_noerr) RETURN
+      status = nf90_inq_varid(ncid, "obs_hour", varid)
+      IF (status == nf90_noerr) THEN
+          status = nf90_get_var(ncid, varid, hour)
+          has_hour = (status == nf90_noerr)
+      END IF
+      status = nf90_close(ncid)
+
+    END SUBROUTINE read_sif_obs_hour
+
     SUBROUTINE read_fsno_for_qc(begg, endg, begc, endc)
 
       USE shr_kind_mod, ONLY: r8 => shr_kind_r8

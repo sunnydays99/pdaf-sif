@@ -65,6 +65,10 @@ t_printensemble =
 watmin_switch =
 swc_mask_snow =
 update_tws =
+update_sif =
+sif_mode =
+sif_hour_first =
+sif_hour_last =
 
 [COSMO]
 nprocs      =
@@ -636,6 +640,69 @@ Default: `0` (TWS DA disabled).
   [`DA:state_setup`](enkfpf:da:state_setup).
 
 For details see [GRACE/TWS Data Assimilation](gracetws).
+
+(enkfpf:clm:update_sif)=
+### CLM:update_sif ###
+
+`CLM:update_sif`: (integer) Switch for SIF data assimilation (eCLM
+with `use_sif = .true.` only). The state vector holds gridcell-mean
+leaf pools plus the model SIF (`SIFESCN`) as observation equivalent.
+
+Default: `0` (SIF DA disabled).
+
+- `1`: leafc and leafn are updated independently.
+- `2`: only leafc is in the state; leafn is scaled with leafc so that
+  the C:N ratio of each patch is kept.
+
+When observation types are switched via `type_clm` in the observation
+files, a `SIF` file uses the value set here (or `1` if it is `0`).
+
+(enkfpf:clm:sif_mode)=
+### CLM:sif_mode ###
+
+`CLM:sif_mode`: (integer) How the model SIF is sampled between two SIF
+analyses.
+
+Default: `0`.
+
+- `0`: Instantaneous (asynchronous EnKF). The gridcell-mean `SIFESCN`
+  of every time step is stored per UTC hour between
+  [`CLM:sif_hour_first`](enkfpf:clm:sif_hour_first) and
+  [`CLM:sif_hour_last`](enkfpf:clm:sif_hour_last) (hourly means if
+  the model time step is shorter than one hour). Each observation is
+  compared with the model value of its own hour, given by the variable
+  `obs_hour` (UTC, may be fractional) in the observation file. The
+  analysis can therefore run once per day after the last overpass; the
+  update is applied to the leaf pools at the analysis time. The buffer
+  is cleared after each SIF analysis and at the start of each UTC day.
+- `1`: Window mean, analogous to
+  [`DA:TWS_smoother`](enkfpf:da:tws_smoother)` = 1`. `SIFESCN`, leafc
+  and leafn are averaged over all time steps since the last SIF
+  analysis (24 h mean); the window length is the time between two SIF
+  observation files (e.g. 3, 8 or 16 days). The relative increment of
+  the window-mean leaf pools is applied to the current pools. The
+  observations must be the same kind of mean (e.g. daily-corrected
+  TROPOSIF `SIF_Corr` averaged over the window), not a mean of
+  instantaneous overpass values. GRACE analyses in between do not reset
+  the SIF window.
+
+Both modes need `use_sif = .true.` in the eCLM namelist; the model is
+then advanced one driver step at a time between analyses.
+
+(enkfpf:clm:sif_hour_first)=
+### CLM:sif_hour_first ###
+
+`CLM:sif_hour_first`: (integer) First UTC hour stored in the SIF buffer
+for `CLM:sif_mode = 0`. Default: `10`.
+
+(enkfpf:clm:sif_hour_last)=
+### CLM:sif_hour_last ###
+
+`CLM:sif_hour_last`: (integer) Last UTC hour stored in the SIF buffer
+for `CLM:sif_mode = 0`. Default: `15`. The SIF analysis time must be
+after the end of this hour. Each buffered hour adds one entry per SIF
+gridcell to the state vector. For TROPOMI (13:30 local solar time) over
+Europe, 10-15 UTC covers about 30 W to 50 E.
 
 (enkfpf:cosmo)=
 ## [COSMO] ##

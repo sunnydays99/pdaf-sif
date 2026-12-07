@@ -91,6 +91,9 @@ void read_enkfpar(char *parname)
   clmswc_mask_snow      = iniparser_getint(pardict,"CLM:swc_mask_snow",0);
   clmupdate_tws         = iniparser_getint(pardict,"CLM:update_tws",0);
   clmupdate_sif         = iniparser_getint(pardict,"CLM:update_sif",0);
+  clmsif_mode           = iniparser_getint(pardict,"CLM:sif_mode",0);
+  clmsif_hour_first     = iniparser_getint(pardict,"CLM:sif_hour_first",10);
+  clmsif_hour_last      = iniparser_getint(pardict,"CLM:sif_hour_last",15);
 
   /* get settings for COSMO */
   nproccosmo      = iniparser_getint(pardict,"COSMO:nprocs",0);

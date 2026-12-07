@@ -956,7 +956,7 @@ contains
     !>     Updates the observation type for the next assimilation cycle when using the OMI interface
     subroutine update_obs_type(obs_type_str)
         use enkf_clm_mod, only: clmupdate_tws, clmupdate_swc, clmupdate_T, &
-                                 clmupdate_texture, clmupdate_sif
+                                 clmupdate_texture, clmupdate_sif, clmupdate_sif_par
         use mod_parallel_pdaf, only: abort_parallel
         implicit none
 
@@ -983,7 +983,12 @@ contains
             clmupdate_swc     = 0
             clmupdate_T       = 0
             clmupdate_texture = 0
-            clmupdate_sif     = 1
+            ! keep the state-vector design from enkf.par (CLM:update_sif = 1 or 2)
+            if (clmupdate_sif_par > 0) then
+                clmupdate_sif = clmupdate_sif_par
+            else
+                clmupdate_sif = 1
+            end if
 
         ! case ('C')
         !     clmupdate_tws     = 0

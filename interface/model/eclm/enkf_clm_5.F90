@@ -71,6 +71,7 @@ subroutine clm_init(finname, pdaf_id, pdaf_max, mype) bind(C,name="clm_init")
   use enkf_clm_mod, only: COMM_model_clm
 #if defined CLMSA
   use enkf_clm_mod, only: define_clm_statevec
+  use enkf_clm_mod, only: sif_acc_init
 #endif
   use clm_varcon, only: averaging_var
 !!<< TSMP PDAF addition end
@@ -188,6 +189,7 @@ subroutine clm_init(finname, pdaf_id, pdaf_max, mype) bind(C,name="clm_init")
 #if defined CLMSA
   averaging_var=0
   call define_clm_statevec(mype)
+  call sif_acc_init()   ! SIF accumulators (only active with use_sif=.true.)
 #endif
 
 
@@ -207,6 +209,9 @@ subroutine clm_advance(ntstep, tstartcycle, mype) bind(C,name="clm_advance")
   use enkf_clm_mod, only : define_clm_statevec
   use enkf_clm_mod, only : set_clm_statevec
   use enkf_clm_mod, only : use_omi_model
+#if defined CLMSA
+  use enkf_clm_mod, only : sif_acc_on, sif_accumulate
+#endif
   use, intrinsic :: iso_C_binding, only : c_int
 
   implicit none
@@ -216,9 +221,23 @@ subroutine clm_advance(ntstep, tstartcycle, mype) bind(C,name="clm_advance")
   integer(c_int),intent(in) :: ntstep
   integer(c_int),intent(in) :: tstartcycle
   integer(c_int),intent(in) :: mype
+  integer :: istep
 
   ! call modified cime_run that runs for a specificied number of timesteps.
+#if defined CLMSA
+  if (sif_acc_on) then
+    ! SIF DA: step through the forecast one driver step at a time so that the
+    ! model SIF can be sampled at every step (hourly buffer / window mean)
+    do istep = 1, ntstep
+      call cime_run(1)
+      call sif_accumulate()
+    end do
+  else
+    call cime_run(ntstep)
+  end if
+#else
   call cime_run(ntstep)
+#endif
 
 #if defined CLMSA
   if (use_omi_model) then

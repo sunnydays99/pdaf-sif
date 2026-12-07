@@ -136,8 +136,33 @@ module enkf_clm_mod
   ! state (dim_l) and never written back to CLM.
   real(r8), parameter :: spval_sif = 1.e36_r8      !< same as clm_varcon spval
   integer :: clm_sif_obs_offset = 0                 !< index before the first SIF obs-equivalent entry
-  real(r8), allocatable :: sifescn_mean_g(:)        !< (begg:endg) gridcell-mean SIFESCN of this member at
-                                                    !< the analysis time, spval where none (used for QC)
+  real(r8), allocatable :: sif_obs_eq_g(:,:)       !< (begg:endg, n_sif_slots) SIF obs equivalent of this
+                                                    !< member, spval where none (used for QC)
+
+  ! ---- Sampling of the model SIF (enkf.par, section [CLM])
+  integer(c_int), bind(C, name="clmsif_mode")       :: clmsif_mode
+  !< 0 = instantaneous: SIFESCN is buffered per UTC hour (clmsif_hour_first ..
+  !<     clmsif_hour_last) during the day; each observation is compared with the
+  !<     model value of its own hour (variable obs_hour in the obs file), so the
+  !<     analysis can happen once per day after the last overpass (asynchronous EnKF).
+  !< 1 = window mean: SIFESCN, leafc and leafn are averaged over all time steps since
+  !<     the last SIF analysis (analogous to TWS_smoother=1); the increment of the
+  !<     mean is applied to the current leaf pools. The window length is set by the
+  !<     time between SIF observation files (e.g. 3, 8 or 16 days).
+  integer(c_int), bind(C, name="clmsif_hour_first") :: clmsif_hour_first  !< first buffered UTC hour (mode 0)
+  integer(c_int), bind(C, name="clmsif_hour_last")  :: clmsif_hour_last   !< last buffered UTC hour (mode 0)
+
+  integer :: clmupdate_sif_par = -1   !< CLM:update_sif from enkf.par; kept when OMI switches obs types
+  integer :: n_sif_slots = 1          !< obs-equivalent values per gridcell: no. of hours (mode 0) or 1 (mode 1)
+  logical :: sif_acc_on = .false.     !< accumulate model SIF every time step (set in sif_acc_init)
+
+  ! Accumulators, filled every model time step by sif_accumulate, indexed (begg:endg)
+  real(r8), allocatable :: sif_acc_sum(:,:)    !< (begg:endg, n_sif_slots) sum of gridcell-mean SIFESCN
+  integer,  allocatable :: sif_acc_cnt(:,:)    !< (begg:endg, n_sif_slots) number of summed time steps
+  real(r8), allocatable :: leafc_acc_sum(:)    !< (begg:endg) sum of gridcell-mean leafc (mode 1)
+  real(r8), allocatable :: leafn_acc_sum(:)    !< (begg:endg) sum of gridcell-mean leafn (mode 1)
+  integer,  allocatable :: leaf_acc_cnt(:)     !< (begg:endg) number of summed time steps (mode 1)
+  integer :: sif_acc_day = -1                  !< mode 0: date (yyyymmdd) the hourly buffer belongs to
 
   ! Within the SIF block (size = n_sif_vars*num_sif_g):
   !   positions             1 ..   num_sif_g = gridcell-average leafc [gC/m2]
@@ -742,13 +767,20 @@ module enkf_clm_mod
 
     ! Record offset BEFORE extending clm_statevecsize
     clm_sif_offset   = clm_statevecsize
+    ! obs-equivalent block: n_sif_slots values per gridcell, slot-major:
+    !   clm_sif_obs_offset + (slot-1)*num_sif_g + k,  k = sif_idx_of_g(g)
+    if (clmsif_mode == 0) then
+      n_sif_slots = clmsif_hour_last - clmsif_hour_first + 1
+    else
+      n_sif_slots = 1
+    end if
     clm_sif_obs_offset = clm_sif_offset + n_sif_vars * num_sif_g
-    clm_varsize_sif    = (n_sif_vars + 1) * num_sif_g
+    clm_varsize_sif    = (n_sif_vars + n_sif_slots) * num_sif_g
     clm_statevecsize   = clm_statevecsize + clm_varsize_sif
 
-    IF (allocated(sifescn_mean_g)) DEALLOCATE(sifescn_mean_g)
-    ALLOCATE(sifescn_mean_g(clm_begg:clm_endg))
-    sifescn_mean_g = spval_sif
+    IF (allocated(sif_obs_eq_g)) DEALLOCATE(sif_obs_eq_g)
+    ALLOCATE(sif_obs_eq_g(clm_begg:clm_endg, n_sif_slots))
+    sif_obs_eq_g = spval_sif
 
     ! Allocate gridcell-level increment arrays (begg:endg, zeroed each cycle)
     IF (allocated(leafc_inc_g)) DEALLOCATE(leafc_inc_g)
@@ -787,7 +819,7 @@ module enkf_clm_mod
     clm_sif_offset  = 0
     n_sif_vars      = 0
     clm_sif_obs_offset = 0
-    IF (allocated(sifescn_mean_g)) DEALLOCATE(sifescn_mean_g)
+    IF (allocated(sif_obs_eq_g)) DEALLOCATE(sif_obs_eq_g)
     num_sif_g       = 0
     IF (allocated(sif_gridcells)) DEALLOCATE(sif_gridcells)
     IF (allocated(sif_idx_of_g))  DEALLOCATE(sif_idx_of_g)
@@ -1194,7 +1226,7 @@ module enkf_clm_mod
 
     implicit none
 
-    integer  :: count, g, p, cc_leafc, cc_leafn
+    integer  :: count, g, p, cc_leafc, cc_leafn, cc, islot
     real(r8), allocatable :: lc_g(:), ln_g(:), wt_g(:)
     real(r8), pointer :: leafc(:), leafn(:)
 
@@ -1221,6 +1253,14 @@ module enkf_clm_mod
         lc_g(g) = lc_g(g) / wt_g(g)
         ln_g(g) = ln_g(g) / wt_g(g)
       end if
+      ! mode 1: window means of leafc/leafn (the increment of the mean is
+      ! applied to the current pools in clm_update_sif, as for TWS_smoother=1)
+      if (clmsif_mode == 1 .and. sif_acc_on) then
+        if (leaf_acc_cnt(g) > 0) then
+          lc_g(g) = leafc_acc_sum(g) / real(leaf_acc_cnt(g), r8)
+          ln_g(g) = leafn_acc_sum(g) / real(leaf_acc_cnt(g), r8)
+        end if
+      end if
 
       clm_statevec(cc_leafc)      = lc_g(g)
       clm_statevec_orig(cc_leafc) = lc_g(g)
@@ -1234,32 +1274,202 @@ module enkf_clm_mod
       end select
     end do
 
-    ! ---- SIF observation equivalent: instantaneous SIFESCN of the last time step,
-    !      gridcell mean over active patches (patches with spval/NaN are skipped;
-    !      non-vegetated patches have SIFESCN = 0 and count with their weight)
-    lc_g = 0.0_r8; wt_g = 0.0_r8
-    do p = clm_begp, clm_endp
-      g = patch%gridcell(p)
-      if (sif_idx_of_g(g) == 0) cycle
-      if (.not. patch%active(p) .or. patch%wtgcell(p) <= 0.0_r8) cycle
-      if (photosyns_inst%sifescn_patch(p) /= spval .and. &
-          photosyns_inst%sifescn_patch(p) == photosyns_inst%sifescn_patch(p)) then   ! not NaN
-        lc_g(g) = lc_g(g) + photosyns_inst%sifescn_patch(p) * patch%wtgcell(p)
-        wt_g(g) = wt_g(g) + patch%wtgcell(p)
-      end if
-    end do
-    sifescn_mean_g = spval_sif
-    do count = 1, num_sif_g
-      g = sif_gridcells(count)
-      if (wt_g(g) > 0.0_r8) sifescn_mean_g(g) = lc_g(g) / wt_g(g)
-      clm_statevec(clm_sif_obs_offset + count)      = merge(sifescn_mean_g(g), 0.0_r8, wt_g(g) > 0.0_r8)
-      clm_statevec_orig(clm_sif_obs_offset + count) = clm_statevec(clm_sif_obs_offset + count)
-      gridcell_state(clm_sif_obs_offset + count)    = g
+    ! ---- SIF observation equivalent from the accumulators (sif_accumulate):
+    !      mode 0: hourly means of the current day, mode 1: window mean.
+    !      Hours/gridcells without accumulated steps -> 0 here and spval in
+    !      sif_obs_eq_g, so their obs are rejected by the QC in obs_SIF_pdafomi.
+    call sif_fill_obs_eq()
+    do islot = 1, n_sif_slots
+      do count = 1, num_sif_g
+        g  = sif_gridcells(count)
+        cc = clm_sif_obs_offset + (islot-1)*num_sif_g + count
+        clm_statevec(cc)      = merge(sif_obs_eq_g(g,islot), 0.0_r8, sif_obs_eq_g(g,islot) < 1.e30_r8)
+        clm_statevec_orig(cc) = clm_statevec(cc)
+        gridcell_state(cc)    = g
+      end do
     end do
 
     deallocate(lc_g, ln_g, wt_g)
 
   end subroutine set_clm_statevec_sif
+
+
+  !===========================================================================
+  ! SIF accumulators (Annika): sampling of the model SIF between analyses
+  !===========================================================================
+  !> Allocate the accumulators. Called once from clm_init after the state
+  !> vector is defined. Accumulation is on whenever the SIF module of eCLM is
+  !> on (use_sif), independent of the current obs type, so that the buffer is
+  !> complete when OMI switches to a SIF observation file.
+  subroutine sif_acc_init()
+    use clm_varctl, only : use_sif
+    implicit none
+
+    clmupdate_sif_par = clmupdate_sif
+    sif_acc_on        = use_sif
+    if (.not. sif_acc_on) return
+
+    if (clmsif_mode /= 0 .and. clmsif_mode /= 1) &
+      error stop "TSMP-PDAF: CLM:sif_mode must be 0 (instantaneous) or 1 (window mean)"
+    if (clmsif_mode == 0) then
+      if (clmsif_hour_first < 0 .or. clmsif_hour_last > 23 .or. &
+          clmsif_hour_last < clmsif_hour_first) &
+        error stop "TSMP-PDAF: need 0 <= CLM:sif_hour_first <= CLM:sif_hour_last <= 23"
+      n_sif_slots = clmsif_hour_last - clmsif_hour_first + 1
+    else
+      n_sif_slots = 1
+    end if
+
+    if (allocated(sif_acc_sum))   deallocate(sif_acc_sum)
+    if (allocated(sif_acc_cnt))   deallocate(sif_acc_cnt)
+    if (allocated(leafc_acc_sum)) deallocate(leafc_acc_sum)
+    if (allocated(leafn_acc_sum)) deallocate(leafn_acc_sum)
+    if (allocated(leaf_acc_cnt))  deallocate(leaf_acc_cnt)
+    allocate(sif_acc_sum(clm_begg:clm_endg, n_sif_slots), sif_acc_cnt(clm_begg:clm_endg, n_sif_slots))
+    allocate(leafc_acc_sum(clm_begg:clm_endg), leafn_acc_sum(clm_begg:clm_endg), &
+             leaf_acc_cnt(clm_begg:clm_endg))
+    call sif_acc_reset()
+  end subroutine sif_acc_init
+
+
+  !> Clear the accumulators: after a SIF analysis (clm_update_sif) and, in
+  !> mode 0, when a new UTC day starts.
+  subroutine sif_acc_reset()
+    implicit none
+    if (.not. sif_acc_on) return
+    sif_acc_sum   = 0.0_r8
+    sif_acc_cnt   = 0
+    leafc_acc_sum = 0.0_r8
+    leafn_acc_sum = 0.0_r8
+    leaf_acc_cnt  = 0
+  end subroutine sif_acc_reset
+
+
+  !> Add the current time step. Called from clm_advance after every single
+  !> eCLM time step (cime_run(1)).
+  !>
+  !> Mode 0: the step goes into the slot of the UTC hour in which it starts,
+  !>         hour = (tod_end - dtime)/3600; with dtime < 1 h the steps of an
+  !>         hour are averaged. Steps outside [hour_first, hour_last] are not used.
+  !> Mode 1: every step is used (24 h mean of SIF, leafc, leafn).
+  !>
+  !> Gridcell means use patch%wtgcell over active patches, as in set_clm_statevec_sif.
+  subroutine sif_accumulate()
+    use clm_instMod,      only : bgc_vegetation_inst, photosyns_inst
+    use PatchType,        only : patch
+    use clm_varcon,       only : spval
+    use clm_time_manager, only : get_curr_date, get_step_size
+    implicit none
+
+    integer  :: yr, mon, day, tod, dtime, ihour, islot, iday, p, g
+    real(r8), allocatable :: s_g(:), w_g(:), lc_g(:), ln_g(:), wl_g(:)
+    real(r8), pointer :: sifescn(:), leafc(:), leafn(:)
+
+    if (.not. sif_acc_on) return
+
+    dtime = get_step_size()
+    ! date/time at the START of the step that has just been completed
+    call get_curr_date(yr, mon, day, tod, offset=-dtime)
+    iday  = yr*10000 + mon*100 + day
+
+    if (clmsif_mode == 0) then
+      ! new UTC day: the hourly buffer of the previous day is no longer needed
+      if (iday /= sif_acc_day) then
+        call sif_acc_reset()
+        sif_acc_day = iday
+      end if
+      ihour = tod / 3600
+      if (ihour < clmsif_hour_first .or. ihour > clmsif_hour_last) return
+      islot = ihour - clmsif_hour_first + 1
+    else
+      islot = 1
+    end if
+
+    sifescn => photosyns_inst%sifescn_patch
+    leafc   => bgc_vegetation_inst%cnveg_carbonstate_inst%leafc_patch
+    leafn   => bgc_vegetation_inst%cnveg_nitrogenstate_inst%leafn_patch
+
+    allocate(s_g(clm_begg:clm_endg), w_g(clm_begg:clm_endg))
+    s_g = 0.0_r8; w_g = 0.0_r8
+    if (clmsif_mode == 1) then
+      allocate(lc_g(clm_begg:clm_endg), ln_g(clm_begg:clm_endg), wl_g(clm_begg:clm_endg))
+      lc_g = 0.0_r8; ln_g = 0.0_r8; wl_g = 0.0_r8
+    end if
+
+    do p = clm_begp, clm_endp
+      g = patch%gridcell(p)
+      if (.not. patch%active(p) .or. patch%wtgcell(p) <= 0.0_r8) cycle
+      if (sifescn(p) /= spval .and. sifescn(p) == sifescn(p)) then      ! skip spval / NaN
+        s_g(g) = s_g(g) + sifescn(p) * patch%wtgcell(p)
+        w_g(g) = w_g(g) + patch%wtgcell(p)
+      end if
+      if (clmsif_mode == 1) then
+        if (leafc(p) /= spval .and. leafc(p) >= 0.0_r8) lc_g(g) = lc_g(g) + leafc(p) * patch%wtgcell(p)
+        if (leafn(p) /= spval .and. leafn(p) >= 0.0_r8) ln_g(g) = ln_g(g) + leafn(p) * patch%wtgcell(p)
+        wl_g(g) = wl_g(g) + patch%wtgcell(p)
+      end if
+    end do
+
+    do g = clm_begg, clm_endg
+      if (w_g(g) > 0.0_r8) then
+        sif_acc_sum(g, islot) = sif_acc_sum(g, islot) + s_g(g) / w_g(g)
+        sif_acc_cnt(g, islot) = sif_acc_cnt(g, islot) + 1
+      end if
+      if (clmsif_mode == 1) then
+        if (wl_g(g) > 0.0_r8) then        ! same weighting as set_clm_statevec_sif
+          leafc_acc_sum(g) = leafc_acc_sum(g) + lc_g(g) / wl_g(g)
+          leafn_acc_sum(g) = leafn_acc_sum(g) + ln_g(g) / wl_g(g)
+          leaf_acc_cnt(g)  = leaf_acc_cnt(g) + 1
+        end if
+      end if
+    end do
+
+    deallocate(s_g, w_g)
+    if (allocated(lc_g)) deallocate(lc_g, ln_g, wl_g)
+  end subroutine sif_accumulate
+
+
+  !> Fill sif_obs_eq_g (begg:endg, n_sif_slots) from the accumulators.
+  !> Slots/gridcells without accumulated steps get spval_sif (-> rejected in
+  !> the QC of obs_SIF_pdafomi). If accumulation is off (use_sif=.false.,
+  !> should not happen with SIF obs), the SIFESCN of the last step is used.
+  subroutine sif_fill_obs_eq()
+    use clm_instMod, only : photosyns_inst
+    use PatchType,   only : patch
+    use clm_varcon,  only : spval
+    implicit none
+    integer  :: g, p, islot
+    real(r8), allocatable :: s_g(:), w_g(:)
+
+    sif_obs_eq_g = spval_sif
+
+    if (sif_acc_on) then
+      do islot = 1, n_sif_slots
+        do g = clm_begg, clm_endg
+          if (sif_idx_of_g(g) == 0) cycle
+          if (sif_acc_cnt(g, islot) > 0) &
+            sif_obs_eq_g(g, islot) = sif_acc_sum(g, islot) / real(sif_acc_cnt(g, islot), r8)
+        end do
+      end do
+    else
+      allocate(s_g(clm_begg:clm_endg), w_g(clm_begg:clm_endg))
+      s_g = 0.0_r8; w_g = 0.0_r8
+      do p = clm_begp, clm_endp
+        g = patch%gridcell(p)
+        if (sif_idx_of_g(g) == 0) cycle
+        if (.not. patch%active(p) .or. patch%wtgcell(p) <= 0.0_r8) cycle
+        if (photosyns_inst%sifescn_patch(p) /= spval .and. &
+            photosyns_inst%sifescn_patch(p) == photosyns_inst%sifescn_patch(p)) then
+          s_g(g) = s_g(g) + photosyns_inst%sifescn_patch(p) * patch%wtgcell(p)
+          w_g(g) = w_g(g) + patch%wtgcell(p)
+        end if
+      end do
+      do g = clm_begg, clm_endg
+        if (w_g(g) > 0.0_r8) sif_obs_eq_g(g, 1) = s_g(g) / w_g(g)
+      end do
+      deallocate(s_g, w_g)
+    end if
+  end subroutine sif_fill_obs_eq
   !===========================================================================
 
 
@@ -1880,6 +2090,8 @@ module enkf_clm_mod
     leafn_inc_g = 0.0_r8
 
     ! ---- scaling factor per gridcell (posterior / prior of the gridcell average)
+    !      sif_mode=1: prior/posterior are WINDOW MEANS of leafc/leafn; the relative
+    !      increment of the mean is applied to the current pools (cf. TWS_smoother=1)
     do count = 1, num_sif_g
       g        = sif_gridcells(count)
       cc_leafc = clm_sif_offset + count
@@ -1922,6 +2134,9 @@ module enkf_clm_mod
     end where
 
     deallocate(sc_c, sc_n, wt_g)
+
+    ! start a new accumulation window / daily buffer after the SIF analysis
+    call sif_acc_reset()
 
   contains
 
