@@ -721,7 +721,7 @@ module enkf_clm_mod
     logical, allocatable :: has_veg(:)
 
     select case (clmupdate_sif)
-    case(1)          ! DART/CLM5 (Huo, 2026): leafc + leafn
+    case(1)          ! leafc + leafn
       n_sif_vars = 2
     case(2)          ! leafc only, leafn follows with fixed C:N
       n_sif_vars = 1
