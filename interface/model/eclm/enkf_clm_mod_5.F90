@@ -87,7 +87,6 @@ module enkf_clm_mod
   integer(c_int), bind(C, name="clmupdate_sif") :: clmupdate_sif
   !< C-bound switch: 0 = no SIF state update
   !<                 1 = state: leafc + leafn, both updated independently
-  !<                     (as in DART/CLM5, Huo, 2026)
   !<                 2 = state: leafc only; leafn is scaled with the realised
   !<                     leafc change (keeps the leaf C:N ratio of every patch)
   !< tlai is NOT updated: in CLM5-BGC it is diagnosed from leafc (SLA) every
@@ -176,8 +175,7 @@ module enkf_clm_mod
   !   LUNA, Vcmax. Only prognostic restart variables are updated, as in DART/CLM5:
   !   Huo, X. (2026). Single and multiple observation type (LAI, SIF, and SWE)
   !   data assimilation in the western U.S.: CLM5 [Computer software]. Zenodo.
-  !   https://doi.org/10.5281/zenodo.20059090 (updates leafc and leafn; SIF and
-  !   LAI are only used for the observation operator and not written back).
+  !   https://doi.org/10.5281/zenodo.20059090
   !===========================================================================
 
 #endif
